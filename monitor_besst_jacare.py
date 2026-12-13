@@ -1,87 +1,838 @@
-if dados["dy_12m"] is None and info.get("dividendYield") is not None:
-            dados["dy_12m"] = _normalizar_dy_pct(info.get("dividendYield"))
+import os
+import time
+import smtplib
+import urllib.parse
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
 
-            margem_pct = ((preco_teto - preco) / preco_teto) * 100.0
+import requests
+import yfinance as yf
+
+
+# ==============================================================================
+# 1. CONFIGURAÇÃO
+# ==============================================================================
+
+TICKERS = [
+    "BBAS3", "ITSA4", "ISAE4", "CXSE3", "BBSE3",
+    "VIVT3", "KLBN4", "AURE3", "TAEE11", "CYRE3",
+    "ALOS3", "B3SA3", "PETR4",
+]
+
+NOMES_EMPRESAS = {
+    "BBAS3": "Banco do Brasil",
+    "ITSA4": "Itaúsa",
+    "ISAE4": "ISA Energia Brasil",
+    "CXSE3": "Caixa Seguridade",
+    "BBSE3": "BB Seguridade",
+    "VIVT3": "Telefônica Brasil Vivo",
+    "KLBN4": "Klabin",
+    "AURE3": "Auren Energia",
+    "TAEE11": "Taesa",
+    "CYRE3": "Cyrela",
+    "ALOS3": "Allos",
+    "B3SA3": "B3 Brasil Bolsa Balcão",
+    "PETR4": "Petrobras",
+}
+
+META_DIVIDEND_YIELD = 0.06
+DESCONTO_JACARE_MIN = 0.15
+ESTIRAMENTO_VENDA_MAX = 0.40
+DY_MAXIMO_REALISTA_PCT = 25.0
+
+BRAPI_TOKEN = os.getenv("BRAPI_TOKEN", "")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+
+WHATSAPP_PHONE = os.getenv("WHATSAPP_PHONE", "")
+WHATSAPP_APIKEY = os.getenv("WHATSAPP_APIKEY", "")
+
+EMAIL_SENDER = os.getenv("EMAIL_SENDER", "")
+EMAIL_PASSWORD = os.getenv("EMAIL_PASSWORD", "")
+EMAIL_RECEIVER = os.getenv("EMAIL_RECEIVER", "")
+
+
+# ==============================================================================
+# 2. REQUISIÇÕES E DATAS
+# ==============================================================================
+
+def requisicao_segura(
+    url: str,
+    params: dict | None = None,
+    headers: dict | None = None,
+    tentativas: int = 3,
+):
+    for tentativa in range(tentativas):
+        try:
+            resposta = requests.get(
+                url,
+                params=params,
+                headers=headers,
+                timeout=12,
+            )
+
+            if resposta.status_code == 200:
+                return resposta
+
+            if resposta.status_code in (429, 500, 502, 503, 504):
+                time.sleep(2 ** tentativa)
+
+        except requests.RequestException:
+            time.sleep(2 ** tentativa)
+
+    return None
+
+
+def _parse_data_iso(valor) -> datetime | None:
+    if not valor:
+        return None
+
+    texto = str(valor).strip()[:10]
+
+    for formato in ("%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(texto, formato)
+        except ValueError:
+            continue
+
+    return None
+
+
+# ==============================================================================
+# 3. COTAÇÕES, PROVENTOS E INDICADORES
+# ==============================================================================
+
+def obter_dados_acao(ticker: str) -> dict:
+    """Busca cotação, proventos dos últimos 12 meses e indicadores."""
+
+    dados = {
+        "ticker": ticker,
+        "preco": None,
+        "dpa_12m": None,
+        "dy_12m": None,
+        "pl": None,
+        "p_vp": None,
+        "roe": None,
+        "divida_ebitda": None,
+        "acima_mm21": None,
+        "variacao_3m_pct": None,
+        "dado_dividendo_suspeito": False,
+        "preco_teto_bazin": None,
+        "margem_seguranca_pct": None,
+    }
+
+    agora = datetime.now()
+    limite_12m = agora - timedelta(days=365)
+
+    # Tenta primeiro a brapi.dev.
+    parametros = {
+        "dividends": "true",
+        "range": "3mo",
+        "interval": "1d",
+    }
+
+    if BRAPI_TOKEN:
+        parametros["token"] = BRAPI_TOKEN
+
+    resposta = requisicao_segura(
+        f"https://brapi.dev/api/quote/{ticker}",
+        params=parametros,
+    )
+
+    if resposta:
+        try:
+            resultados = resposta.json().get("results", [])
+
+            if resultados:
+                item = resultados[0]
+
+                preco_brapi = item.get("regularMarketPrice")
+                if preco_brapi:
+                    preco_brapi = float(preco_brapi)
+                    if preco_brapi > 0:
+                        dados["preco"] = preco_brapi
+
+                dados["pl"] = item.get("priceEarnings")
+                dados["p_vp"] = item.get("priceToBook")
+
+                dividendos = (
+                    item.get("dividendsData", {})
+                    .get("cashDividends", [])
+                )
+
+                if dividendos:
+                    total_dividendos = 0.0
+                    encontrou_data_valida = False
+
+                    for dividendo in dividendos:
+                        # Só conta dividendos com data de pagamento conhecida.
+                        data_pagamento = _parse_data_iso(
+                            dividendo.get("paymentDate")
+                        )
+
+                        try:
+                            valor = float(dividendo.get("rate") or 0.0)
+                        except (TypeError, ValueError):
+                            continue
+
+                        if data_pagamento is None:
+                            continue
+
+                        encontrou_data_valida = True
+
+                        if (
+                            limite_12m <= data_pagamento <= agora
+                            and valor > 0
+                        ):
+                            total_dividendos += valor
+
+                    if encontrou_data_valida and total_dividendos > 0:
+                        dados["dpa_12m"] = round(total_dividendos, 4)
+
+                historico = item.get("historicalDataPrice", [])
+                historico = sorted(
+                    historico,
+                    key=lambda registro: registro.get("date", 0),
+                )
+
+                fechamentos = [
+                    float(registro["close"])
+                    for registro in historico
+                    if registro.get("close") is not None
+                ]
+
+                if len(fechamentos) >= 2 and fechamentos[0] > 0:
+                    variacao = (
+                        (fechamentos[-1] - fechamentos[0])
+                        / fechamentos[0]
+                    ) * 100
+                    dados["variacao_3m_pct"] = round(variacao, 2)
+
+                if len(fechamentos) >= 21:
+                    media_21 = sum(fechamentos[-21:]) / 21
+                    dados["acima_mm21"] = fechamentos[-1] >= media_21
+
+        except (ValueError, TypeError, KeyError):
+            pass
+
+    # Complementa com Yahoo Finance quando faltarem dados.
+    try:
+        ativo = yf.Ticker(f"{ticker}.SA")
+        info = ativo.info or {}
+
+        # Usa preços não ajustados para comparar com a cotação regular.
+        historico_yf = ativo.history(
+            period="3mo",
+            auto_adjust=False,
+        )
+
+        if dados["preco"] is None:
+            preco_yf = (
+                info.get("currentPrice")
+                or info.get("regularMarketPrice")
+            )
+
+            if preco_yf:
+                preco_yf = float(preco_yf)
+                if preco_yf > 0:
+                    dados["preco"] = preco_yf
+
+        if dados["pl"] is None:
+            dados["pl"] = info.get("trailingPE")
+
+        if dados["p_vp"] is None:
+            dados["p_vp"] = info.get("priceToBook")
+
+        if (
+            dados["roe"] is None
+            and info.get("returnOnEquity") is not None
+        ):
+            dados["roe"] = round(
+                float(info["returnOnEquity"]) * 100,
+                2,
+            )
+
+        if (
+            dados["divida_ebitda"] is None
+            and info.get("debtToEbitda") is not None
+        ):
+            dados["divida_ebitda"] = round(
+                float(info["debtToEbitda"]),
+                2,
+            )
+
+        # dividendRate e dividendYield podem ser valores projetados.
+        # Por isso, usa-se a série de dividendos efetivamente registrada.
+        if dados["dpa_12m"] is None:
+            serie_dividendos = ativo.dividends
+
+            if (
+                serie_dividendos is not None
+                and not serie_dividendos.empty
+            ):
+                inicio = datetime.now() - timedelta(days=365)
+
+                try:
+                    indice_sem_fuso = (
+                        serie_dividendos.index.tz_localize(None)
+                    )
+                    serie_dividendos = serie_dividendos[
+                        indice_sem_fuso >= inicio
+                    ]
+                except (AttributeError, TypeError):
+                    serie_dividendos = serie_dividendos[
+                        serie_dividendos.index >= inicio
+                    ]
+
+                total_yf = sum(
+                    float(valor)
+                    for valor in serie_dividendos.tolist()
+                    if float(valor) > 0
+                )
+
+                if total_yf > 0:
+                    dados["dpa_12m"] = round(total_yf, 4)
+
+        if (
+            historico_yf is not None
+            and not historico_yf.empty
+            and len(historico_yf["Close"]) >= 2
+        ):
+            fechamentos_yf = [
+                float(valor)
+                for valor in historico_yf["Close"].dropna().tolist()
+                if float(valor) > 0
+            ]
+
+            if (
+                dados["variacao_3m_pct"] is None
+                and len(fechamentos_yf) >= 2
+                and fechamentos_yf[0] > 0
+            ):
+                variacao = (
+                    (fechamentos_yf[-1] - fechamentos_yf[0])
+                    / fechamentos_yf[0]
+                ) * 100
+                dados["variacao_3m_pct"] = round(variacao, 2)
+
+            if (
+                dados["acima_mm21"] is None
+                and len(fechamentos_yf) >= 21
+            ):
+                media_21_yf = sum(fechamentos_yf[-21:]) / 21
+                dados["acima_mm21"] = (
+                    fechamentos_yf[-1] >= media_21_yf
+                )
+
+            if dados["preco"] is None and fechamentos_yf:
+                dados["preco"] = fechamentos_yf[-1]
+
+    except Exception:
+        # Mantém os dados já obtidos caso o Yahoo Finance falhe.
+        pass
+
+    preco = dados["preco"]
+    dpa = dados["dpa_12m"]
+
+    if preco is not None and preco > 0 and dpa is not None and dpa > 0:
+        dy_calculado_pct = (dpa / preco) * 100
+
+        if dy_calculado_pct > DY_MAXIMO_REALISTA_PCT:
+            dados["dado_dividendo_suspeito"] = True
+            dados["dpa_12m"] = None
+            dados["dy_12m"] = None
+        else:
+            preco_teto = dpa / META_DIVIDEND_YIELD
+            margem_pct = (
+                (preco_teto - preco) / preco_teto
+            ) * 100
+
+            # Guarda valores precisos para classificar sem erro de arredondamento.
             dados["_preco_teto_bazin_preciso"] = preco_teto
-            dados["_margem_seguranca_pct_precisa"] = margem_pct
             dados["preco_teto_bazin"] = round(preco_teto, 2)
-            dados["margem_seguranca_pct"] = round(margem_pct, 1)
             dados["margem_seguranca_pct"] = margem_pct
-            if dados["dy_12m"] is None:
+            dados["dy_12m"] = round(dy_calculado_pct, 2)
+
+    return dados
+
+
+# ==============================================================================
+# 4. BUSCA E ANÁLISE DE MANCHETES
+# ==============================================================================
+
 def buscar_manchetes(ticker: str, max_itens: int = 5) -> list:
-    query = urllib.parse.quote(f"{ticker} OR {ticker[:4]} dividendos inadimplência gestão resultado")
     nome = NOMES_EMPRESAS.get(ticker, ticker)
-    consulta = f'"{ticker}" OR "{nome}" (dividendos OR inadimplência OR gestão OR resultado)'
+
+    consulta = (
+        f'"{ticker}" OR "{nome}" '
+        "(dividendos OR inadimplência OR gestão OR resultado)"
+    )
+
     query = urllib.parse.quote(consulta)
-    url = f"https://news.google.com/rss/search?q={query}&hl=pt-BR&gl=BR&ceid=BR:pt-419"
+    url = (
+        "https://news.google.com/rss/search"
+        f"?q={query}&hl=pt-BR&gl=BR&ceid=BR:pt-419"
+    )
+
+    resposta = requisicao_segura(url)
+    manchetes = []
+
+    if resposta:
+        try:
+            raiz = ET.fromstring(resposta.content)
+
+            for item in raiz.findall(".//item")[:max_itens]:
+                titulo = item.find("title")
+                data_publicacao = item.find("pubDate")
+
+                if titulo is not None and titulo.text:
+                    data_texto = ""
+
+                    if data_publicacao is not None and data_publicacao.text:
+                        data_texto = data_publicacao.text[:16]
+
+                    manchetes.append(
+                        f"- {titulo.text} ({data_texto})"
+                    )
+
+        except ET.ParseError:
+            pass
+
+    return manchetes
+
+
+def analisar_risco_lateralizacao_ia(
+    dados: dict,
+    manchetes: list,
+) -> dict:
+    """Analisa manchetes; ausência de avaliação não é tratada como baixo risco."""
+
+    if not manchetes:
+        return {
             "risco_estrutural": False,
-            "resumo_risco": "Nenhuma manchete relevante encontrada no feed recente.",
-            "resumo_risco": "Nenhuma manchete relevante encontrada no feed; risco não avaliado.",
+            "avaliacao_disponivel": False,
+            "resumo_risco": (
+                "Nenhuma manchete relevante encontrada; "
+                "risco não avaliado."
+            ),
         }
+
+    resultado = {
         "risco_estrutural": False,
         "avaliacao_disponivel": False,
-        "resumo_risco": f"{len(manchetes)} manchete(s) encontrada(s); sem alerta crítico confirmado pela IA.",
-        "resumo_risco": f"{len(manchetes)} manchete(s) encontrada(s); risco ainda não avaliado.",
+        "resumo_risco": (
+            f"{len(manchetes)} manchete(s) encontrada(s); "
+            "risco ainda não avaliado."
+        ),
     }
-            if texto:
-                resultado["risco_estrutural"] = texto.upper().startswith("RISCO_ALTO")
-                texto_upper = texto.upper().strip()
-                if texto_upper.startswith("RISCO_ALTO:"):
-                    resultado["risco_estrutural"] = True
-                    resultado["avaliacao_disponivel"] = True
-                elif texto_upper.startswith("RISCO_BAIXO:"):
-                    resultado["avaliacao_disponivel"] = True
-                else:
-                    resultado["resumo_risco"] = "Resposta da IA fora do formato esperado; risco não avaliado."
-                    return resultado
-                resultado["resumo_risco"] = texto
+
+    if not GEMINI_API_KEY:
+        resultado["resumo_risco"] = (
+            "Chave da IA ausente; risco das notícias não avaliado."
+        )
+        return resultado
+
+    prompt = (
+        "Você é um analista de ações da B3. "
+        "Analise as manchetes fornecidas, sem inventar fatos.\n"
+        f"Ativo: {dados['ticker']}.\n"
+        f"Preço: {dados['preco']}.\n"
+        f"Margem em relação ao teto: "
+        f"{dados['margem_seguranca_pct']}%.\n"
+        "Manchetes recentes:\n"
+        + "\n".join(manchetes)
+        + "\n\n"
+        "Responda em até duas frases curtas em português. "
+        "Comece exatamente com 'RISCO_ALTO:' se as manchetes "
+        "indicarem risco estrutural relevante; comece com "
+        "'RISCO_BAIXO:' se não indicarem esse risco. "
+        "Explique o motivo objetivamente."
+    )
+
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    )
+
+    corpo = {
+        "contents": [
+            {
+                "parts": [
+                    {"text": prompt}
+                ]
+            }
+        ]
+    }
+
+    try:
+        resposta = requests.post(url, json=corpo, timeout=15)
+
+        if resposta.status_code != 200:
+            resultado["resumo_risco"] = (
+                f"IA indisponível (HTTP {resposta.status_code}); "
+                "risco não avaliado."
+            )
+            return resultado
+
+        texto = (
+            resposta.json()
+            .get("candidates", [{}])[0]
+            .get("content", {})
+            .get("parts", [{}])[0]
+            .get("text", "")
+            .strip()
+        )
+
+        texto_upper = texto.upper()
+
+        if texto_upper.startswith("RISCO_ALTO:"):
+            resultado["risco_estrutural"] = True
+            resultado["avaliacao_disponivel"] = True
+            resultado["resumo_risco"] = texto
+
+        elif texto_upper.startswith("RISCO_BAIXO:"):
+            resultado["avaliacao_disponivel"] = True
+            resultado["resumo_risco"] = texto
+
         else:
-            resultado["resumo_risco"] = f"IA indisponível (HTTP {resp.status_code}); risco não avaliado."
-    except requests.RequestException:
-        pass
-        resultado["resumo_risco"] = "Falha ao consultar a IA; risco não avaliado."
+            resultado["resumo_risco"] = (
+                "Resposta da IA fora do formato esperado; "
+                "risco não avaliado."
+            )
 
+    except (
+        requests.RequestException,
+        ValueError,
+        KeyError,
+        IndexError,
+        TypeError,
+    ):
+        resultado["resumo_risco"] = (
+            "Falha ao consultar ou interpretar a IA; "
+            "risco não avaliado."
+        )
+
+    return resultado
+
+
+# ==============================================================================
+# 5. CLASSIFICAÇÃO
+# ==============================================================================
+
+def classificar_acao(dados: dict, ia_risco: dict) -> dict:
+    margem = dados.get("margem_seguranca_pct")
+    roe = dados.get("roe")
+    divida = dados.get("divida_ebitda")
+    acima_mm21 = dados.get("acima_mm21")
     preco = dados.get("preco")
-    teto = dados.get("preco_teto_bazin")
-    teto = dados.get("_preco_teto_bazin_preciso", dados.get("preco_teto_bazin"))
 
+    teto = dados.get(
+        "_preco_teto_bazin_preciso",
+        dados.get("preco_teto_bazin"),
+    )
+
+    if dados.get("dado_dividendo_suspeito"):
+        return {
+            "sinal": "REVISAR DADO DE DIVIDENDO",
+            "prioridade": 4,
+            "motivo": (
+                "DY calculado acima do limite configurado; "
+                "confira a fonte dos proventos."
+            ),
+        }
+
+    if (
+        margem is None
+        or preco is None
+        or teto is None
+        or teto <= 0
+    ):
+        return {
+            "sinal": "DADOS INCOMPLETOS",
+            "prioridade": 5,
+            "motivo": (
+                "Não foi possível obter cotação e proventos "
+                "suficientes para calcular o teto."
+            ),
+        }
 
     if not ia_risco.get("avaliacao_disponivel", False):
         return {
             "sinal": "DADOS INCOMPLETOS — RISCO NÃO AVALIADO",
             "prioridade": 5,
-            "motivo": "Preço e teto foram calculados, mas o risco das notícias não foi validado pela IA.",
+            "motivo": (
+                "Preço e teto foram calculados, mas o risco das "
+                "notícias não foi validado pela IA."
+            ),
         }
 
-    acima_teto_pct = ((preco - teto) / teto) * 100.0 if preco > teto else 0.0
+    acima_teto_pct = (
+        ((preco - teto) / teto) * 100
+        if preco > teto
+        else 0.0
+    )
+
+    nota_mm21 = (
+        " (cotação abaixo da MM21)"
+        if acima_mm21 is False
+        else ""
+    )
+
+    fundamentos_criticos = (
+        roe is not None
+        and roe < 5.0
+        and divida is not None
+        and divida > 4.5
+    )
+
+    if fundamentos_criticos and (
+        ia_risco["risco_estrutural"]
+        or acima_teto_pct >= ESTIRAMENTO_VENDA_MAX * 100
+    ):
+        return {
+            "sinal": "REVISAR / RISCO DE VENDA",
+            "prioridade": 1,
+            "motivo": (
+                "Fundamentos pressionados combinados com "
+                "estiramento de preço ou risco estrutural."
+            ),
+        }
+
+    if acima_teto_pct >= ESTIRAMENTO_VENDA_MAX * 100:
+        if ia_risco["risco_estrutural"] or fundamentos_criticos:
+            return {
+                "sinal": "ESTICADA / AVALIAR VENDA",
+                "prioridade": 2,
+                "motivo": (
+                    f"Preço {acima_teto_pct:.1f}% acima do "
+                    "Preço-Teto Bazin, com alerta de risco."
+                ),
+            }
+
+        return {
+            "sinal": "ACIMA DO TETO / ATENÇÃO",
+            "prioridade": 3,
+            "motivo": (
+                f"Preço {acima_teto_pct:.1f}% acima do "
+                "Preço-Teto Bazin; evite compras apressadas."
+            ),
+        }
+
+    if margem >= DESCONTO_JACARE_MIN * 100:
+        if ia_risco["risco_estrutural"]:
+            return {
+                "sinal": "OPORTUNIDADE COM CAUTELA",
+                "prioridade": 2,
+                "motivo": (
+                    f"Desconto de {margem:.1f}% abaixo do teto, "
+                    "mas há alerta estrutural nas notícias"
+                    f"{nota_mm21}."
+                ),
+            }
+
+        return {
+            "sinal": "BOCA DO JACARÉ (COMPRA FORTE)",
+            "prioridade": 1,
+            "motivo": (
+                f"Desconto de {margem:.1f}% abaixo do "
+                f"Preço-Teto{nota_mm21}."
+            ),
+        }
+
+    if margem > 0:
+        if ia_risco["risco_estrutural"]:
+            return {
+                "sinal": "ABAIXO DO TETO / AGUARDAR",
+                "prioridade": 3,
+                "motivo": (
+                    f"Desconto de {margem:.1f}% abaixo do teto, "
+                    "mas as notícias indicam cautela"
+                    f"{nota_mm21}."
+                ),
+            }
+
+        return {
+            "sinal": "APORTE RECOMENDADO",
+            "prioridade": 2,
+            "motivo": (
+                f"Desconto de {margem:.1f}% abaixo do "
+                f"Preço-Teto{nota_mm21}."
+            ),
+        }
+
+    return {
+        "sinal": "MANTER / NÃO APORTAR",
+        "prioridade": 4,
+        "motivo": (
+            f"Preço {acima_teto_pct:.1f}% acima do "
+            "Preço-Teto. Avalie antes de aportar."
+        ),
+    }
+
+
+# ==============================================================================
+# 6. ENVIO DE ALERTAS
+# ==============================================================================
+
+def enviar_whatsapp(mensagem: str):
+    if not (WHATSAPP_PHONE and WHATSAPP_APIKEY):
+        return
+
+    texto_limpo = mensagem[:1400]
+
+    url = (
+        "https://api.callmebot.com/whatsapp.php"
+        f"?phone={urllib.parse.quote(WHATSAPP_PHONE)}"
+        f"&text={urllib.parse.quote(texto_limpo)}"
+        f"&apikey={urllib.parse.quote(WHATSAPP_APIKEY)}"
+    )
+
+    requisicao_segura(url)
+
+
+def enviar_email(assunto: str, corpo_texto: str):
+    if not (
+        EMAIL_SENDER
+        and EMAIL_PASSWORD
+        and EMAIL_RECEIVER
+    ):
+        return
+
+    mensagem = MIMEMultipart()
+    mensagem["From"] = EMAIL_SENDER
+    mensagem["To"] = EMAIL_RECEIVER
+    mensagem["Subject"] = assunto
+    mensagem.attach(MIMEText(corpo_texto, "plain", "utf-8"))
+
+    try:
+        with smtplib.SMTP_SSL(
+            "smtp.gmail.com",
+            465,
+            timeout=15,
+        ) as servidor:
+            servidor.login(EMAIL_SENDER, EMAIL_PASSWORD)
+            servidor.send_message(mensagem)
+
+    except Exception:
+        pass
+
+
+# ==============================================================================
+# 7. EXECUÇÃO DO RADAR
+# ==============================================================================
+
+def rodar_monitor():
     alertas_acionaveis = []
-    relatorio_completo = ["RADAR BESST + JACARÉ — RELATÓRIO AUTOMÁTICO\n"]
     tem_pendencias = False
-    gerado_em = datetime.now().astimezone().strftime("%d/%m/%Y %H:%M %Z")
-    relatorio_completo = [
-        f"RADAR BESST + JACARÉ — RELATÓRIO AUTOMÁTICO\nGerado em: {gerado_em} (não é o horário de atualização das fontes)\n"
-        "Critérios: teto Bazin = proventos pagos nos últimos 12 meses / DY-meta; "
-        "margem positiva indica preço abaixo do teto. Dados dependem das fontes consultadas.\n"
+
+    gerado_em = datetime.now().astimezone().strftime(
+        "%d/%m/%Y %H:%M %Z"
+    )
+
+    relatorio = [
+        (
+            "RADAR BESST + JACARÉ — RELATÓRIO AUTOMÁTICO\n"
+            f"Gerado em: {gerado_em} "
+            "(este horário não confirma a atualização das fontes)\n"
+            "Critério do teto: proventos pagos nos últimos 12 meses "
+            "divididos pela meta de DY. Margem positiva indica preço "
+            "abaixo do teto. Os dados dependem das fontes consultadas.\n"
+        )
     ]
 
-        decisao = classificar_acao(dados, ia_risco)
+    sinais_sem_alerta = {
+        "MANTER / NÃO APORTAR",
+        "DADOS INCOMPLETOS",
+        "DADOS INCOMPLETOS — RISCO NÃO AVALIADO",
+        "REVISAR DADO DE DIVIDENDO",
+        "ACIMA DO TETO / ATENÇÃO",
+    }
+
+    for ticker in TICKERS:
+        dados = obter_dados_acao(ticker)
+        manchetes = buscar_manchetes(ticker)
+        risco_ia = analisar_risco_lateralizacao_ia(
+            dados,
+            manchetes,
+        )
+        decisao = classificar_acao(dados, risco_ia)
+
         if decisao["sinal"].startswith("DADOS INCOMPLETOS"):
             tem_pendencias = True
 
-        teto_str = f"R$ {dados['preco_teto_bazin']:.2f}" if dados["preco_teto_bazin"] is not None else "N/D"
-        margem_str = f"{dados['margem_seguranca_pct']}%" if dados["margem_seguranca_pct"] is not None else "N/D"
-        margem_str = f"{dados['margem_seguranca_pct']:.1f}%" if dados["margem_seguranca_pct"] is not None else "N/D"
-        dy_str = f"{dados['dy_12m']:.2f}%" if dados["dy_12m"] is not None else "N/D"
-            "DADOS INCOMPLETOS",
-            "DADOS INCOMPLETOS — RISCO NÃO AVALIADO",
-            "REVISAR DADO DE DIVIDENDO",
-        enviar_whatsapp(msg_whats)
-        enviar_email("Radar BESST + Jacaré: Alertas de Aporte / Risco", texto_email)
-        enviar_email(f"Radar BESST + Jacaré — Alertas ({gerado_em})", texto_email)
-    else:
-        assunto = "Relatório com dados pendentes" if tem_pendencias else "Sem alertas acionáveis"
-        enviar_email(f"Radar BESST + Jacaré — {assunto} ({gerado_em})", texto_email)
+        preco = dados["preco"]
+        teto = dados["preco_teto_bazin"]
+        margem = dados["margem_seguranca_pct"]
+        dy = dados["dy_12m"]
 
+        preco_texto = (
+            f"R$ {preco:.2f}"
+            if preco is not None
+            else "N/D"
+        )
+        teto_texto = (
+            f"R$ {teto:.2f}"
+            if teto is not None
+            else "N/D"
+        )
+        margem_texto = (
+            f"{margem:.1f}%"
+            if margem is not None
+            else "N/D"
+        )
+        dy_texto = (
+            f"{dy:.2f}%"
+            if dy is not None
+            else "N/D"
+        )
+
+        bloco = (
+            f"*{ticker}* — {decisao['sinal']}\n"
+            f"Preço: {preco_texto} | "
+            f"Teto Bazin: {teto_texto} | "
+            f"Margem: {margem_texto} | DY: {dy_texto}\n"
+            f"Análise: {decisao['motivo']}\n"
+            f"Contexto: {risco_ia['resumo_risco']}"
+        )
+
+        relatorio.append(bloco + "\n" + "-" * 35)
+
+        if decisao["sinal"] not in sinais_sem_alerta:
+            alertas_acionaveis.append(
+                f"*{ticker}* [{decisao['sinal']}]\n"
+                f"Preço: {preco_texto} | "
+                f"Teto: {teto_texto} ({margem_texto})\n"
+                f"{risco_ia['resumo_risco']}"
+            )
+
+    texto_email = "\n".join(relatorio)
+    print(texto_email)
+
+    if alertas_acionaveis:
+        mensagem_whatsapp = (
+            "RADAR B3 (BESST + JACARÉ)\n\n"
+            + "\n\n".join(alertas_acionaveis)
+        )
+
+        enviar_whatsapp(mensagem_whatsapp)
+        assunto = f"Radar BESST + Jacaré — Alertas ({gerado_em})"
+
+    elif tem_pendencias:
+        assunto = (
+            "Radar BESST + Jacaré — "
+            f"Relatório com dados pendentes ({gerado_em})"
+        )
+
+    else:
+        assunto = (
+            "Radar BESST + Jacaré — "
+            f"Sem alertas acionáveis ({gerado_em})"
+        )
+
+    enviar_email(assunto, texto_email)
+
+
+# Este bloco precisa permanecer no final do arquivo.
 if __name__ == "__main__":
-    rodar_monitor()
     rodar_monitor()
