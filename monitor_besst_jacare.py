@@ -99,6 +99,9 @@ def obter_dados_acao(ticker: str) -> dict:
         "ticker": ticker,
         "preco": None,
         "dpa_12m": None,
+        "dpa_12m_brapi": None,
+        "dpa_12m_yfinance": None,
+        "fontes_proventos_divergentes": False,
         "dy_12m": None,
         "pl": None,
         "p_vp": None,
@@ -157,7 +160,7 @@ def obter_dados_acao(ticker: str) -> dict:
                     total_div += valor_div
 
                 if total_div > 0 and datas_validas > 0:
-                    dados["dpa_12m"] = round(total_div, 4)
+                    dados["dpa_12m_brapi"] = total_div
 
             hist = item.get("historicalDataPrice", [])
             hist_ordenado = sorted(hist, key=lambda h: h.get("date", 0))
@@ -192,20 +195,19 @@ def obter_dados_acao(ticker: str) -> dict:
         if dados["divida_ebitda"] is None and info.get("debtToEbitda") is not None:
             dados["divida_ebitda"] = round(float(info["debtToEbitda"]), 2)
 
-        # Fallback: Yahoo indexa sua série pela data ex. Só usa a série
-        # inteira quando a brapi não entregou DPA válido, sem misturar fontes.
-        if dados["dpa_12m"] is None:
-            serie_div = tk_yf.dividends
-            if serie_div is not None and not serie_div.empty:
-                inicio = datetime.now() - timedelta(days=365)
-                try:
-                    indice = serie_div.index.tz_localize(None)
-                    serie_div = serie_div[indice >= inicio]
-                except (AttributeError, TypeError):
-                    serie_div = serie_div[serie_div.index >= inicio]
-                total_yf = sum(float(v) for v in serie_div.tolist() if float(v) > 0)
-                if total_yf > 0:
-                    dados["dpa_12m"] = round(total_yf, 4)
+        # Consulta também o histórico do Yahoo mesmo quando a BrAPI trouxe
+        # proventos, para detectar somas incompletas ou divergentes entre fontes.
+        serie_div = tk_yf.dividends
+        if serie_div is not None and not serie_div.empty:
+            inicio = datetime.now() - timedelta(days=365)
+            try:
+                indice = serie_div.index.tz_localize(None)
+                serie_div = serie_div[indice >= inicio]
+            except (AttributeError, TypeError):
+                serie_div = serie_div[serie_div.index >= inicio]
+            total_yf = sum(float(v) for v in serie_div.tolist() if float(v) > 0)
+            if total_yf > 0:
+                dados["dpa_12m_yfinance"] = total_yf
 
         if not hist_yf.empty and len(hist_yf["Close"]) >= 2:
             closes_yf = [float(x) for x in hist_yf["Close"].dropna().tolist() if float(x) > 0]
@@ -218,6 +220,21 @@ def obter_dados_acao(ticker: str) -> dict:
                 dados["preco"] = closes_yf[-1]
     except Exception:
         pass
+
+    # Não publica teto se as duas fontes disponíveis discordarem materialmente.
+    dpa_brapi = dados.get("dpa_12m_brapi")
+    dpa_yfinance = dados.get("dpa_12m_yfinance")
+    if dpa_brapi is not None and dpa_yfinance is not None:
+        diferenca = abs(dpa_brapi - dpa_yfinance)
+        tolerancia = max(0.02, max(dpa_brapi, dpa_yfinance) * 0.03)
+        if diferenca > tolerancia:
+            dados["fontes_proventos_divergentes"] = True
+        else:
+            dados["dpa_12m"] = round(dpa_brapi, 6)
+    elif dpa_brapi is not None:
+        dados["dpa_12m"] = round(dpa_brapi, 6)
+    elif dpa_yfinance is not None:
+        dados["dpa_12m"] = round(dpa_yfinance, 6)
 
     preco = dados["preco"]
     dpa = dados["dpa_12m"]
@@ -439,6 +456,18 @@ def classificar_acao(dados: dict, ia_risco: dict) -> dict:
             "sinal": "REVISAR DADO DE DIVIDENDO",
             "prioridade": 4,
             "motivo": "Dividend Yield retornado acima do limite realista; conferir fonte de proventos.",
+        }
+
+    if dados.get("fontes_proventos_divergentes"):
+        valor_brapi = dados.get("dpa_12m_brapi")
+        valor_yfinance = dados.get("dpa_12m_yfinance")
+        return {
+            "sinal": "DADOS INCOMPLETOS — PROVENTOS DIVERGENTES",
+            "prioridade": 5,
+            "motivo": (
+                "As fontes discordam sobre os proventos dos últimos 12 meses; teto e DY não calculados. "
+                f"BrAPI: R$ {valor_brapi:.4f}/ação; Yahoo: R$ {valor_yfinance:.4f}/ação."
+            ),
         }
 
     if margem is None or preco is None or teto is None or teto <= 0:
