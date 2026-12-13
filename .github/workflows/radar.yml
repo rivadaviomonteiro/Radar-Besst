@@ -1,0 +1,36 @@
+name: Radar BESST e Metodo do Jacare
+
+on:
+  schedule:
+    # 14:00 UTC = 11:00 BRT | 20:30 UTC = 17:30 BRT (segunda a sexta)
+    - cron: "0 14 * * 1-5"
+    - cron: "30 20 * * 1-5"
+  workflow_dispatch:
+
+jobs:
+  executar-radar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Baixar código
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar dependências
+        run: |
+          pip install requests yfinance
+
+      - name: Rodar monitor
+        env:
+          BRAPI_TOKEN: ${{ secrets.BRAPI_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          WHATSAPP_PHONE: ${{ secrets.WHATSAPP_PHONE }}
+          WHATSAPP_APIKEY: ${{ secrets.WHATSAPP_APIKEY }}
+          EMAIL_SENDER: ${{ secrets.EMAIL_SENDER }}
+          EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
+          EMAIL_RECEIVER: ${{ secrets.EMAIL_RECEIVER }}
+        run: python monitor_besst_jacare.py
