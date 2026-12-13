@@ -3,6 +3,7 @@ import time
 import smtplib
 import urllib.parse
 import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 import requests
@@ -20,6 +21,7 @@ TICKERS = [
 META_DIVIDEND_YIELD = 0.06      # 6% ao ano (Preço-Teto Bazin = DPA / 0.06)
 DESCONTO_JACARE_MIN = 0.15      # 15% abaixo do Preço-Teto = Compra Forte ("Boca do Jacaré")
 ESTIRAMENTO_VENDA_MAX = 0.40    # 40% acima do Preço-Teto = Alerta de revisão/realização
+DY_MAXIMO_REALISTA_PCT = 25.0   # Trava contra dados corrompidos/duplicados de DY em APIs
 
 # Variáveis de ambiente (configure no GitHub Secrets ou no seu .env)
 BRAPI_TOKEN = os.getenv("BRAPI_TOKEN", "")
@@ -49,11 +51,36 @@ def requisicao_segura(url: str, params: dict = None, headers: dict = None, tenta
     return None
 
 
+def _parse_data_iso(valor) -> datetime | None:
+    if not valor:
+        return None
+    texto = str(valor).strip()[:10]
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(texto, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _normalizar_dy_pct(dy_raw: float | None) -> float | None:
+    if dy_raw is None:
+        return None
+    val = float(dy_raw)
+    if val <= 0:
+        return None
+    # Em algumas APIs vem como fração (0.085 -> 8.5%) e em outras já como percentual (8.5)
+    dy_pct = val * 100.0 if val <= 1.0 else val
+    if dy_pct > DY_MAXIMO_REALISTA_PCT:
+        return None
+    return round(dy_pct, 2)
+
+
 # ==============================================================================
 # 3. COLETA AUTOMÁTICA DE COTAÇÃO, INDICADORES E HISTÓRICO (B3)
 # ==============================================================================
 def obter_dados_acao(ticker: str) -> dict:
-    """Busca cotação, dividendos e indicadores da B3 via brapi.dev + yfinance."""
+    """Busca cotação, dividendos dos últimos 12 meses e indicadores da B3."""
     dados = {
         "ticker": ticker,
         "preco": None,
@@ -65,9 +92,12 @@ def obter_dados_acao(ticker: str) -> dict:
         "divida_ebitda": None,
         "acima_mm21": None,
         "variacao_3m_pct": None,
+        "dado_dividendo_suspeito": False,
     }
 
-    # 1) Tenta brapi.dev com módulos fundamentalistas e dividendos
+    limite_12m = datetime.now() - timedelta(days=365)
+
+    # 1) Tenta brapi.dev com dividendos e série histórica
     params = {"dividends": "true", "range": "3mo", "interval": "1d"}
     if BRAPI_TOKEN:
         params["token"] = BRAPI_TOKEN
@@ -77,38 +107,42 @@ def obter_dados_acao(ticker: str) -> dict:
         payload = resp.json().get("results", [])
         if payload:
             item = payload[0]
-            dados["preco"] = item.get("regularMarketPrice")
+            preco_brapi = item.get("regularMarketPrice")
+            if preco_brapi and float(preco_brapi) > 0:
+                dados["preco"] = float(preco_brapi)
+
             dados["pl"] = item.get("priceEarnings")
             dados["p_vp"] = item.get("priceToBook")
 
-            # Soma dividendos/JCP pagos nos últimos 12 meses se disponível
             divs = item.get("dividendsData", {}).get("cashDividends", [])
             if divs:
-                total_div = sum(
-                    float(d.get("rate", 0) or 0)
-                    for d in divs
-                    if str(d.get("paymentDate", "")) >= "2025-12-10"
-                )
+                total_div = 0.0
+                for d in divs:
+                    dt_pag = _parse_data_iso(d.get("paymentDate") or d.get("lastDatePrior"))
+                    valor_div = float(d.get("rate") or 0.0)
+                    if valor_div > 0 and (dt_pag is None or dt_pag >= limite_12m):
+                        total_div += valor_div
                 if total_div > 0:
-                    dados["dpa_12m"] = total_div
+                    dados["dpa_12m"] = round(total_div, 4)
 
-            # Série histórica de 3 meses para tendência e média móvel de 21 pregões
             hist = item.get("historicalDataPrice", [])
             closes = [float(h["close"]) for h in hist if h.get("close") is not None]
-            if len(closes) >= 2:
-                dados["variacao_3m_pct"] = ((closes[-1] - closes[0]) / closes[0]) * 100
+            if len(closes) >= 2 and closes[0] > 0:
+                dados["variacao_3m_pct"] = round(((closes[-1] - closes[0]) / closes[0]) * 100, 2)
             if len(closes) >= 21:
                 mm21 = sum(closes[-21:]) / 21
                 dados["acima_mm21"] = closes[-1] >= mm21
 
-    # 2) Complementa com yfinance para dados faltantes (preço, DY, ROE, dívida, MM21)
+    # 2) Complementa com yfinance para dados faltantes
     try:
         tk_yf = yf.Ticker(f"{ticker}.SA")
         info = tk_yf.info or {}
         hist_yf = tk_yf.history(period="3mo")
 
         if dados["preco"] is None:
-            dados["preco"] = info.get("currentPrice") or info.get("regularMarketPrice")
+            preco_yf = info.get("currentPrice") or info.get("regularMarketPrice")
+            if preco_yf and float(preco_yf) > 0:
+                dados["preco"] = float(preco_yf)
 
         if dados["pl"] is None:
             dados["pl"] = info.get("trailingPE")
@@ -117,22 +151,23 @@ def obter_dados_acao(ticker: str) -> dict:
             dados["p_vp"] = info.get("priceToBook")
 
         if dados["roe"] is None and info.get("returnOnEquity") is not None:
-            dados["roe"] = float(info["returnOnEquity"]) * 100
+            dados["roe"] = round(float(info["returnOnEquity"]) * 100, 2)
 
         if dados["divida_ebitda"] is None and info.get("debtToEbitda") is not None:
-            dados["divida_ebitda"] = float(info["debtToEbitda"])
+            dados["divida_ebitda"] = round(float(info["debtToEbitda"]), 2)
 
         if dados["dpa_12m"] is None and info.get("dividendRate") is not None:
-            dados["dpa_12m"] = float(info["dividendRate"])
+            dpa_yf = float(info["dividendRate"])
+            if dpa_yf > 0:
+                dados["dpa_12m"] = round(dpa_yf, 4)
 
         if dados["dy_12m"] is None and info.get("dividendYield") is not None:
-            dy_raw = float(info["dividendYield"])
-            dados["dy_12m"] = dy_raw * 100 if dy_raw <= 1 else dy_raw
+            dados["dy_12m"] = _normalizar_dy_pct(info.get("dividendYield"))
 
         if not hist_yf.empty and len(hist_yf["Close"]) >= 2:
-            closes_yf = hist_yf["Close"].dropna().tolist()
+            closes_yf = [float(x) for x in hist_yf["Close"].dropna().tolist() if float(x) > 0]
             if dados["variacao_3m_pct"] is None and len(closes_yf) >= 2:
-                dados["variacao_3m_pct"] = ((closes_yf[-1] - closes_yf[0]) / closes_yf[0]) * 100
+                dados["variacao_3m_pct"] = round(((closes_yf[-1] - closes_yf[0]) / closes_yf[0]) * 100, 2)
             if dados["acima_mm21"] is None and len(closes_yf) >= 21:
                 mm21_yf = sum(closes_yf[-21:]) / 21
                 dados["acima_mm21"] = closes_yf[-1] >= mm21_yf
@@ -141,16 +176,25 @@ def obter_dados_acao(ticker: str) -> dict:
     except Exception:
         pass
 
-    # Calcula Preço-Teto Bazin e Margem de Segurança se houver Preço e DPA
     preco = dados["preco"]
     dpa = dados["dpa_12m"]
-    if preco and dpa and dpa > 0:
-        preco_teto = dpa / META_DIVIDEND_YIELD
-        margem_pct = ((preco_teto - preco) / preco_teto) * 100
-        dados["preco_teto_bazin"] = round(preco_teto, 2)
-        dados["margem_seguranca_pct"] = round(margem_pct, 1)
-        if dados["dy_12m"] is None:
-            dados["dy_12m"] = round((dpa / preco) * 100, 2)
+
+    # Valida coerência entre DPA e Preço antes de calcular Preço-Teto Bazin
+    if preco and preco > 0 and dpa and dpa > 0:
+        dy_calculado_pct = (dpa / preco) * 100.0
+        if dy_calculado_pct > DY_MAXIMO_REALISTA_PCT:
+            dados["dado_dividendo_suspeito"] = True
+            dados["dpa_12m"] = None
+            dados["dy_12m"] = None
+            dados["preco_teto_bazin"] = None
+            dados["margem_seguranca_pct"] = None
+        else:
+            preco_teto = dpa / META_DIVIDEND_YIELD
+            margem_pct = ((preco_teto - preco) / preco_teto) * 100.0
+            dados["preco_teto_bazin"] = round(preco_teto, 2)
+            dados["margem_seguranca_pct"] = round(margem_pct, 1)
+            if dados["dy_12m"] is None:
+                dados["dy_12m"] = round(dy_calculado_pct, 2)
     else:
         dados["preco_teto_bazin"] = None
         dados["margem_seguranca_pct"] = None
@@ -233,17 +277,11 @@ def classificar_acao(dados: dict, ia_risco: dict) -> dict:
     divida = dados.get("divida_ebitda")
     acima_mm21 = dados.get("acima_mm21")
 
-    # Deterioração forte de fundamentos/alavancagem -> alerta de revisão/venda
-    fundamentos_ruins = (
-        (roe is not None and roe < 8.0)
-        or (divida is not None and divida > 4.0)
-    )
-
-    if fundamentos_ruins:
+    if dados.get("dado_dividendo_suspeito"):
         return {
-            "sinal": "REVISAR / RISCO DE VENDA",
-            "prioridade": 1,
-            "motivo": "Deterioração de rentabilidade (ROE) ou alavancagem elevada.",
+            "sinal": "REVISAR DADO DE DIVIDENDO",
+            "prioridade": 4,
+            "motivo": "Dividend Yield retornado acima do limite realista; conferir fonte de proventos.",
         }
 
     if margem is None:
@@ -251,6 +289,17 @@ def classificar_acao(dados: dict, ia_risco: dict) -> dict:
             "sinal": "DADOS INCOMPLETOS",
             "prioridade": 5,
             "motivo": "Sem histórico suficiente de proventos/preço para calcular teto.",
+        }
+
+    # Deterioração severa e combinada de fundamentos
+    fundamentos_criticos = (
+        (roe is not None and roe < 5.0 and divida is not None and divida > 4.5)
+    )
+    if fundamentos_criticos:
+        return {
+            "sinal": "REVISAR / RISCO DE VENDA",
+            "prioridade": 1,
+            "motivo": "ROE muito baixo combinado com alavancagem elevada.",
         }
 
     # Esticada acima do Preço-Teto
@@ -301,7 +350,6 @@ def classificar_acao(dados: dict, ia_risco: dict) -> dict:
 def enviar_whatsapp(mensagem: str):
     if not (WHATSAPP_PHONE and WHATSAPP_APIKEY):
         return
-    # Limita tamanho para manter leitura limpa e responsiva no celular
     texto_limpo = mensagem[:1400]
     url = (
         f"https://api.callmebot.com/whatsapp.php"
@@ -355,8 +403,12 @@ def rodar_monitor():
         )
         relatorio_completo.append(bloco + "\n" + "-" * 35)
 
-        # Dispara alerta apenas para oportunidades, cautela anti-lateralização ou revisão/venda
-        if decisao["sinal"] != "MANTER / NÃO APORTAR" and decisao["sinal"] != "DADOS INCOMPLETOS":
+        sinais_sem_alerta = {
+            "MANTER / NÃO APORTAR",
+            "DADOS INCOMPLETOS",
+            "REVISAR DADO DE DIVIDENDO",
+        }
+        if decisao["sinal"] not in sinais_sem_alerta:
             alertas_acionaveis.append(
                 f"*{ticker}* [{decisao['sinal']}]\n"
                 f"Preço: {preco_str} | Teto: {teto_str} ({margem_str})\n"
