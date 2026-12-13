@@ -189,7 +189,7 @@ def obter_dados_acao(ticker: str) -> dict:
             dados["margem_seguranca_pct"] = None
         else:
             preco_teto = dpa / META_DIVIDEND_YIELD
-            # Margem positiva = abaixo do teto; margem negativa = acima do teto
+            # Desconto/margem percentual em relação ao Preço-Teto (positivo = abaixo do teto)
             margem_pct = ((preco_teto - preco) / preco_teto) * 100.0
             dados["preco_teto_bazin"] = round(preco_teto, 2)
             dados["margem_seguranca_pct"] = round(margem_pct, 1)
@@ -226,11 +226,17 @@ def buscar_manchetes(ticker: str, max_itens: int = 5) -> list:
 
 def analisar_risco_lateralizacao_ia(dados: dict, manchetes: list) -> dict:
     """Avalia se há risco estrutural de lateralização (inadimplência, gestão, queda de lucro)."""
+    if not manchetes:
+        return {
+            "risco_estrutural": False,
+            "resumo_risco": "Nenhuma manchete relevante encontrada no feed recente.",
+        }
+
     resultado = {
         "risco_estrutural": False,
-        "resumo_risco": "Sem alertas críticos detectados nas manchetes recentes.",
+        "resumo_risco": f"{len(manchetes)} manchete(s) encontrada(s); sem alerta crítico confirmado pela IA.",
     }
-    if not GEMINI_API_KEY or not manchetes:
+    if not GEMINI_API_KEY:
         return resultado
 
     prompt = (
@@ -293,10 +299,9 @@ def classificar_acao(dados: dict, ia_risco: dict) -> dict:
             "motivo": "Sem histórico suficiente de proventos ou cotação para calcular teto.",
         }
 
-    # Percentual efetivo de quanto o preço está acima do teto (quando preco > teto)
     acima_teto_pct = ((preco - teto) / teto) * 100.0 if preco > teto else 0.0
+    nota_mm21 = " (cotação abaixo da MM21)" if acima_mm21 is False else ""
 
-    # Deterioração severa combinada de fundamentos
     fundamentos_criticos = (
         roe is not None and roe < 5.0 and divida is not None and divida > 4.5
     )
@@ -307,7 +312,6 @@ def classificar_acao(dados: dict, ia_risco: dict) -> dict:
             "motivo": "Fundamentos pressionados combinados com estiramento ou risco estrutural.",
         }
 
-    # Esticada acima do Preço-Teto (exige estiramento relevante + risco estrutural ou fundamentos fracos)
     if acima_teto_pct >= (ESTIRAMENTO_VENDA_MAX * 100):
         if ia_risco["risco_estrutural"] or fundamentos_criticos:
             return {
@@ -321,24 +325,17 @@ def classificar_acao(dados: dict, ia_risco: dict) -> dict:
             "motivo": f"Preço {acima_teto_pct:.1f}% acima do Preço-Teto Bazin sem alerta crítico; evitar compras apressadas.",
         }
 
-    # Abaixo do Preço-Teto -> checa filtro anti-lateralização
     if margem >= (DESCONTO_JACARE_MIN * 100):
         if ia_risco["risco_estrutural"]:
             return {
                 "sinal": "OPORTUNIDADE COM CAUTELA (ANTI-LATERALIZAÇÃO)",
                 "prioridade": 2,
-                "motivo": f"Margem de {margem:.1f}% abaixo do teto, mas há alerta estrutural nas notícias.",
-            }
-        if acima_mm21 is False:
-            return {
-                "sinal": "BOCA DO JACARÉ / OBSERVAR TENDÊNCIA",
-                "prioridade": 2,
-                "motivo": f"Margem de {margem:.1f}% abaixo do teto, mas cotação ainda abaixo da MM21.",
+                "motivo": f"Desconto de {margem:.1f}% abaixo do teto, mas há alerta estrutural nas notícias{nota_mm21}.",
             }
         return {
             "sinal": "BOCA DO JACARÉ (COMPRA FORTE)",
             "prioridade": 1,
-            "motivo": f"Margem de {margem:.1f}% abaixo do teto e acima da MM21 sem alerta estrutural.",
+            "motivo": f"Desconto de {margem:.1f}% abaixo do Preço-Teto sem alerta estrutural{nota_mm21}.",
         }
 
     if margem > 0:
@@ -346,12 +343,12 @@ def classificar_acao(dados: dict, ia_risco: dict) -> dict:
             return {
                 "sinal": "ABAIXO DO TETO / AGUARDAR DEFINIÇÃO",
                 "prioridade": 3,
-                "motivo": f"Margem de {margem:.1f}% abaixo do teto, mas notícia aponta cautela.",
+                "motivo": f"Desconto de {margem:.1f}% abaixo do teto, mas notícia aponta cautela{nota_mm21}.",
             }
         return {
             "sinal": "APORTE RECOMENDADO",
             "prioridade": 2,
-            "motivo": f"Margem positiva de {margem:.1f}% abaixo do Preço-Teto.",
+            "motivo": f"Desconto de {margem:.1f}% abaixo do Preço-Teto{nota_mm21}.",
         }
 
     return {
