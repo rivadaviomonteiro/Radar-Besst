@@ -14,7 +14,8 @@ import yfinance as yf
 # ==============================================================================
 TICKERS = [
     "BBAS3", "ITSA4", "ISAE4", "CXSE3", "BBSE3",
-    "SAPR11", "VIVT3", "KLBN4", "AURE3"
+    "VIVT3", "KLBN4", "AURE3", "TAEE11", "CYRE3",
+    "ALOS3", "B3SA3", "PETR4"
 ]
 
 # Parâmetros do método BESST + Jacaré
@@ -69,7 +70,6 @@ def _normalizar_dy_pct(dy_raw: float | None) -> float | None:
     val = float(dy_raw)
     if val <= 0:
         return None
-    # Em algumas APIs vem como fração (0.085 -> 8.5%) e em outras já como percentual (8.5)
     dy_pct = val * 100.0 if val <= 1.0 else val
     if dy_pct > DY_MAXIMO_REALISTA_PCT:
         return None
@@ -179,7 +179,6 @@ def obter_dados_acao(ticker: str) -> dict:
     preco = dados["preco"]
     dpa = dados["dpa_12m"]
 
-    # Valida coerência entre DPA e Preço antes de calcular Preço-Teto Bazin
     if preco and preco > 0 and dpa and dpa > 0:
         dy_calculado_pct = (dpa / preco) * 100.0
         if dy_calculado_pct > DY_MAXIMO_REALISTA_PCT:
@@ -190,6 +189,7 @@ def obter_dados_acao(ticker: str) -> dict:
             dados["margem_seguranca_pct"] = None
         else:
             preco_teto = dpa / META_DIVIDEND_YIELD
+            # Margem positiva = abaixo do teto; margem negativa = acima do teto
             margem_pct = ((preco_teto - preco) / preco_teto) * 100.0
             dados["preco_teto_bazin"] = round(preco_teto, 2)
             dados["margem_seguranca_pct"] = round(margem_pct, 1)
@@ -276,6 +276,8 @@ def classificar_acao(dados: dict, ia_risco: dict) -> dict:
     roe = dados.get("roe")
     divida = dados.get("divida_ebitda")
     acima_mm21 = dados.get("acima_mm21")
+    preco = dados.get("preco")
+    teto = dados.get("preco_teto_bazin")
 
     if dados.get("dado_dividendo_suspeito"):
         return {
@@ -284,44 +286,59 @@ def classificar_acao(dados: dict, ia_risco: dict) -> dict:
             "motivo": "Dividend Yield retornado acima do limite realista; conferir fonte de proventos.",
         }
 
-    if margem is None:
+    if margem is None or preco is None or teto is None or teto <= 0:
         return {
             "sinal": "DADOS INCOMPLETOS",
             "prioridade": 5,
-            "motivo": "Sem histórico suficiente de proventos/preço para calcular teto.",
+            "motivo": "Sem histórico suficiente de proventos ou cotação para calcular teto.",
         }
 
-    # Deterioração severa e combinada de fundamentos
+    # Percentual efetivo de quanto o preço está acima do teto (quando preco > teto)
+    acima_teto_pct = ((preco - teto) / teto) * 100.0 if preco > teto else 0.0
+
+    # Deterioração severa combinada de fundamentos
     fundamentos_criticos = (
-        (roe is not None and roe < 5.0 and divida is not None and divida > 4.5)
+        roe is not None and roe < 5.0 and divida is not None and divida > 4.5
     )
-    if fundamentos_criticos:
+    if fundamentos_criticos and (ia_risco["risco_estrutural"] or acima_teto_pct >= (ESTIRAMENTO_VENDA_MAX * 100)):
         return {
             "sinal": "REVISAR / RISCO DE VENDA",
             "prioridade": 1,
-            "motivo": "ROE muito baixo combinado com alavancagem elevada.",
+            "motivo": "Fundamentos pressionados combinados com estiramento ou risco estrutural.",
         }
 
-    # Esticada acima do Preço-Teto
-    if margem <= -(ESTIRAMENTO_VENDA_MAX * 100):
+    # Esticada acima do Preço-Teto (exige estiramento relevante + risco estrutural ou fundamentos fracos)
+    if acima_teto_pct >= (ESTIRAMENTO_VENDA_MAX * 100):
+        if ia_risco["risco_estrutural"] or fundamentos_criticos:
+            return {
+                "sinal": "ESTIÇADA / AVALIAR VENDA",
+                "prioridade": 2,
+                "motivo": f"Preço {acima_teto_pct:.1f}% acima do Preço-Teto Bazin com alerta de risco.",
+            }
         return {
-            "sinal": "ESTIÇADA / AVALIAR VENDA",
-            "prioridade": 2,
-            "motivo": f"Preço {abs(margem):.1f}% acima do Preço-Teto Bazin.",
+            "sinal": "ACIMA DO TETO / ATENÇÃO",
+            "prioridade": 3,
+            "motivo": f"Preço {acima_teto_pct:.1f}% acima do Preço-Teto Bazin sem alerta crítico; evitar compras apressadas.",
         }
 
     # Abaixo do Preço-Teto -> checa filtro anti-lateralização
     if margem >= (DESCONTO_JACARE_MIN * 100):
-        if ia_risco["risco_estrutural"] or acima_mm21 is False:
+        if ia_risco["risco_estrutural"]:
             return {
                 "sinal": "OPORTUNIDADE COM CAUTELA (ANTI-LATERALIZAÇÃO)",
                 "prioridade": 2,
-                "motivo": "Desconto atrativo, mas há risco de lateralização/tendência fraca.",
+                "motivo": f"Margem de {margem:.1f}% abaixo do teto, mas há alerta estrutural nas notícias.",
+            }
+        if acima_mm21 is False:
+            return {
+                "sinal": "BOCA DO JACARÉ / OBSERVAR TENDÊNCIA",
+                "prioridade": 2,
+                "motivo": f"Margem de {margem:.1f}% abaixo do teto, mas cotação ainda abaixo da MM21.",
             }
         return {
             "sinal": "BOCA DO JACARÉ (COMPRA FORTE)",
             "prioridade": 1,
-            "motivo": f"Margem de {margem:.1f}% abaixo do teto sem alerta estrutural.",
+            "motivo": f"Margem de {margem:.1f}% abaixo do teto e acima da MM21 sem alerta estrutural.",
         }
 
     if margem > 0:
@@ -329,18 +346,18 @@ def classificar_acao(dados: dict, ia_risco: dict) -> dict:
             return {
                 "sinal": "ABAIXO DO TETO / AGUARDAR DEFINIÇÃO",
                 "prioridade": 3,
-                "motivo": "Preço abaixo do teto, mas notícia aponta cautela.",
+                "motivo": f"Margem de {margem:.1f}% abaixo do teto, mas notícia aponta cautela.",
             }
         return {
             "sinal": "APORTE RECOMENDADO",
             "prioridade": 2,
-            "motivo": f"Margem positiva de {margem:.1f}% frente ao Preço-Teto.",
+            "motivo": f"Margem positiva de {margem:.1f}% abaixo do Preço-Teto.",
         }
 
     return {
         "sinal": "MANTER / NÃO APORTAR",
         "prioridade": 4,
-        "motivo": f"Acima do Preço-Teto ({margem:.1f}%). Segurar posição.",
+        "motivo": f"Preço {acima_teto_pct:.1f}% acima do Preço-Teto. Segurar posição.",
     }
 
 
@@ -407,6 +424,7 @@ def rodar_monitor():
             "MANTER / NÃO APORTAR",
             "DADOS INCOMPLETOS",
             "REVISAR DADO DE DIVIDENDO",
+            "ACIMA DO TETO / ATENÇÃO",
         }
         if decisao["sinal"] not in sinais_sem_alerta:
             alertas_acionaveis.append(
