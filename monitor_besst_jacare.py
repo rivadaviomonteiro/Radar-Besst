@@ -1,0 +1,376 @@
+import os
+import time
+import smtplib
+import urllib.parse
+import xml.etree.ElementTree as ET
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+import requests
+import yfinance as yf
+
+# ==============================================================================
+# 1. CONFIGURAÇÃO DA LISTA DE AÇÕES (Basta adicionar ou remover tickers aqui)
+# ==============================================================================
+TICKERS = [
+    "BBAS3", "ITSA4", "ISAE4", "CXSE3", "BBSE3",
+    "SAPR11", "VIVT3", "KLBN4", "AURE3"
+]
+
+# Parâmetros do método BESST + Jacaré
+META_DIVIDEND_YIELD = 0.06      # 6% ao ano (Preço-Teto Bazin = DPA / 0.06)
+DESCONTO_JACARE_MIN = 0.15      # 15% abaixo do Preço-Teto = Compra Forte ("Boca do Jacaré")
+ESTIRAMENTO_VENDA_MAX = 0.40    # 40% acima do Preço-Teto = Alerta de revisão/realização
+
+# Variáveis de ambiente (configure no GitHub Secrets ou no seu .env)
+BRAPI_TOKEN = os.getenv("BRAPI_TOKEN", "")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+
+WHATSAPP_PHONE = os.getenv("WHATSAPP_PHONE", "")      # Ex: 5585999999999
+WHATSAPP_APIKEY = os.getenv("WHATSAPP_APIKEY", "")    # Chave do CallMeBot
+
+EMAIL_SENDER = os.getenv("EMAIL_SENDER", "")
+EMAIL_PASSWORD = os.getenv("EMAIL_PASSWORD", "")    # App Password do Gmail
+EMAIL_RECEIVER = os.getenv("EMAIL_RECEIVER", "")
+
+
+# ==============================================================================
+# 2. FUNÇÃO RESPONSIVA DE REQUISIÇÃO (Retry + Timeout)
+# ==============================================================================
+def requisicao_segura(url: str, params: dict = None, headers: dict = None, tentativas: int = 3):
+    for i in range(tentativas):
+        try:
+            resp = requests.get(url, params=params, headers=headers, timeout=12)
+            if resp.status_code == 200:
+                return resp
+            if resp.status_code in (429, 500, 502, 503, 504):
+                time.sleep(2 ** i)
+        except requests.RequestException:
+            time.sleep(2 ** i)
+    return None
+
+
+# ==============================================================================
+# 3. COLETA AUTOMÁTICA DE COTAÇÃO, INDICADORES E HISTÓRICO (B3)
+# ==============================================================================
+def obter_dados_acao(ticker: str) -> dict:
+    """Busca cotação, dividendos e indicadores da B3 via brapi.dev + yfinance."""
+    dados = {
+        "ticker": ticker,
+        "preco": None,
+        "dpa_12m": None,
+        "dy_12m": None,
+        "pl": None,
+        "p_vp": None,
+        "roe": None,
+        "divida_ebitda": None,
+        "acima_mm21": None,
+        "variacao_3m_pct": None,
+    }
+
+    # 1) Tenta brapi.dev com módulos fundamentalistas e dividendos
+    params = {"dividends": "true", "range": "3mo", "interval": "1d"}
+    if BRAPI_TOKEN:
+        params["token"] = BRAPI_TOKEN
+
+    resp = requisicao_segura(f"https://brapi.dev/api/quote/{ticker}", params=params)
+    if resp:
+        payload = resp.json().get("results", [])
+        if payload:
+            item = payload[0]
+            dados["preco"] = item.get("regularMarketPrice")
+            dados["pl"] = item.get("priceEarnings")
+            dados["p_vp"] = item.get("priceToBook")
+
+            # Soma dividendos/JCP pagos nos últimos 12 meses se disponível
+            divs = item.get("dividendsData", {}).get("cashDividends", [])
+            if divs:
+                total_div = sum(
+                    float(d.get("rate", 0) or 0)
+                    for d in divs
+                    if str(d.get("paymentDate", "")) >= "2025-12-10"
+                )
+                if total_div > 0:
+                    dados["dpa_12m"] = total_div
+
+            # Série histórica de 3 meses para tendência e média móvel de 21 pregões
+            hist = item.get("historicalDataPrice", [])
+            closes = [float(h["close"]) for h in hist if h.get("close") is not None]
+            if len(closes) >= 2:
+                dados["variacao_3m_pct"] = ((closes[-1] - closes[0]) / closes[0]) * 100
+            if len(closes) >= 21:
+                mm21 = sum(closes[-21:]) / 21
+                dados["acima_mm21"] = closes[-1] >= mm21
+
+    # 2) Complementa com yfinance para dados faltantes (preço, DY, ROE, dívida, MM21)
+    try:
+        tk_yf = yf.Ticker(f"{ticker}.SA")
+        info = tk_yf.info or {}
+        hist_yf = tk_yf.history(period="3mo")
+
+        if dados["preco"] is None:
+            dados["preco"] = info.get("currentPrice") or info.get("regularMarketPrice")
+
+        if dados["pl"] is None:
+            dados["pl"] = info.get("trailingPE")
+
+        if dados["p_vp"] is None:
+            dados["p_vp"] = info.get("priceToBook")
+
+        if dados["roe"] is None and info.get("returnOnEquity") is not None:
+            dados["roe"] = float(info["returnOnEquity"]) * 100
+
+        if dados["divida_ebitda"] is None and info.get("debtToEbitda") is not None:
+            dados["divida_ebitda"] = float(info["debtToEbitda"])
+
+        if dados["dpa_12m"] is None and info.get("dividendRate") is not None:
+            dados["dpa_12m"] = float(info["dividendRate"])
+
+        if dados["dy_12m"] is None and info.get("dividendYield") is not None:
+            dy_raw = float(info["dividendYield"])
+            dados["dy_12m"] = dy_raw * 100 if dy_raw <= 1 else dy_raw
+
+        if not hist_yf.empty and len(hist_yf["Close"]) >= 2:
+            closes_yf = hist_yf["Close"].dropna().tolist()
+            if dados["variacao_3m_pct"] is None and len(closes_yf) >= 2:
+                dados["variacao_3m_pct"] = ((closes_yf[-1] - closes_yf[0]) / closes_yf[0]) * 100
+            if dados["acima_mm21"] is None and len(closes_yf) >= 21:
+                mm21_yf = sum(closes_yf[-21:]) / 21
+                dados["acima_mm21"] = closes_yf[-1] >= mm21_yf
+            if dados["preco"] is None and closes_yf:
+                dados["preco"] = closes_yf[-1]
+    except Exception:
+        pass
+
+    # Calcula Preço-Teto Bazin e Margem de Segurança se houver Preço e DPA
+    preco = dados["preco"]
+    dpa = dados["dpa_12m"]
+    if preco and dpa and dpa > 0:
+        preco_teto = dpa / META_DIVIDEND_YIELD
+        margem_pct = ((preco_teto - preco) / preco_teto) * 100
+        dados["preco_teto_bazin"] = round(preco_teto, 2)
+        dados["margem_seguranca_pct"] = round(margem_pct, 1)
+        if dados["dy_12m"] is None:
+            dados["dy_12m"] = round((dpa / preco) * 100, 2)
+    else:
+        dados["preco_teto_bazin"] = None
+        dados["margem_seguranca_pct"] = None
+
+    return dados
+
+
+# ==============================================================================
+# 4. BUSCA DE NOTÍCIAS E FILTRO ANTI-LATERALIZAÇÃO COM IA (GEMINI)
+# ==============================================================================
+def buscar_manchetes(ticker: str, max_itens: int = 5) -> list:
+    query = urllib.parse.quote(f"{ticker} OR {ticker[:4]} dividendos inadimplência gestão resultado")
+    url = f"https://news.google.com/rss/search?q={query}&hl=pt-BR&gl=BR&ceid=BR:pt-419"
+    resp = requisicao_segura(url)
+    manchetes = []
+    if resp:
+        try:
+            root = ET.fromstring(resp.content)
+            for item in root.findall(".//item")[:max_itens]:
+                titulo = item.find("title")
+                pub_date = item.find("pubDate")
+                if titulo is not None and titulo.text:
+                    data_str = pub_date.text[:16] if pub_date is not None and pub_date.text else ""
+                    manchetes.append(f"- {titulo.text} ({data_str})")
+        except ET.ParseError:
+            pass
+    return manchetes
+
+
+def analisar_risco_lateralizacao_ia(dados: dict, manchetes: list) -> dict:
+    """Avalia se há risco estrutural de lateralização (inadimplência, gestão, queda de lucro)."""
+    resultado = {
+        "risco_estrutural": False,
+        "resumo_risco": "Sem alertas críticos detectados nas manchetes recentes.",
+    }
+    if not GEMINI_API_KEY or not manchetes:
+        return resultado
+
+    prompt = (
+        f"Você é um analista de ações de dividendos na B3 (método BESST e preço-teto de Bazin).\n"
+        f"Analise o ativo {dados['ticker']} (Preço: R$ {dados['preco']}, Margem vs Teto: {dados['margem_seguranca_pct']}%, "
+        f"ROE: {dados['roe']}%, Dívida/EBITDA: {dados['divida_ebitda']}, Acima MM21: {dados['acima_mm21']}).\n"
+        f"Manchetes recentes:\n" + "\n".join(manchetes) + "\n\n"
+        f"Responda em NO MÁXIMO 2 frases curtas em português:\n"
+        f"1) Comece com 'RISCO_ALTO:' se houver indício de inadimplência crescente, mudança de gestão/CEO relevante, "
+        f"queda de lucro ou fator que possa manter a ação lateralizada por muitos meses; ou comece com 'RISCO_BAIXO:' "
+        f"se parecer ruído de curto prazo/mercado.\n"
+        f"2) Explique objetivamente o motivo."
+    )
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    body = {"contents": [{"parts": [{"text": prompt}]}]}
+
+    try:
+        resp = requests.post(url, json=body, timeout=15)
+        if resp.status_code == 200:
+            texto = (
+                resp.json()
+                .get("candidates", [{}])[0]
+                .get("content", {})
+                .get("parts", [{}])[0]
+                .get("text", "")
+                .strip()
+            )
+            if texto:
+                resultado["risco_estrutural"] = texto.upper().startswith("RISCO_ALTO")
+                resultado["resumo_risco"] = texto
+    except requests.RequestException:
+        pass
+
+    return resultado
+
+
+# ==============================================================================
+# 5. MOTOR DE DECISÃO BESST + JACARÉ
+# ==============================================================================
+def classificar_acao(dados: dict, ia_risco: dict) -> dict:
+    margem = dados.get("margem_seguranca_pct")
+    roe = dados.get("roe")
+    divida = dados.get("divida_ebitda")
+    acima_mm21 = dados.get("acima_mm21")
+
+    # Deterioração forte de fundamentos/alavancagem -> alerta de revisão/venda
+    fundamentos_ruins = (
+        (roe is not None and roe < 8.0)
+        or (divida is not None and divida > 4.0)
+    )
+
+    if fundamentos_ruins:
+        return {
+            "sinal": "REVISAR / RISCO DE VENDA",
+            "prioridade": 1,
+            "motivo": "Deterioração de rentabilidade (ROE) ou alavancagem elevada.",
+        }
+
+    if margem is None:
+        return {
+            "sinal": "DADOS INCOMPLETOS",
+            "prioridade": 5,
+            "motivo": "Sem histórico suficiente de proventos/preço para calcular teto.",
+        }
+
+    # Esticada acima do Preço-Teto
+    if margem <= -(ESTIRAMENTO_VENDA_MAX * 100):
+        return {
+            "sinal": "ESTIÇADA / AVALIAR VENDA",
+            "prioridade": 2,
+            "motivo": f"Preço {abs(margem):.1f}% acima do Preço-Teto Bazin.",
+        }
+
+    # Abaixo do Preço-Teto -> checa filtro anti-lateralização
+    if margem >= (DESCONTO_JACARE_MIN * 100):
+        if ia_risco["risco_estrutural"] or acima_mm21 is False:
+            return {
+                "sinal": "OPORTUNIDADE COM CAUTELA (ANTI-LATERALIZAÇÃO)",
+                "prioridade": 2,
+                "motivo": "Desconto atrativo, mas há risco de lateralização/tendência fraca.",
+            }
+        return {
+            "sinal": "BOCA DO JACARÉ (COMPRA FORTE)",
+            "prioridade": 1,
+            "motivo": f"Margem de {margem:.1f}% abaixo do teto sem alerta estrutural.",
+        }
+
+    if margem > 0:
+        if ia_risco["risco_estrutural"]:
+            return {
+                "sinal": "ABAIXO DO TETO / AGUARDAR DEFINIÇÃO",
+                "prioridade": 3,
+                "motivo": "Preço abaixo do teto, mas notícia aponta cautela.",
+            }
+        return {
+            "sinal": "APORTE RECOMENDADO",
+            "prioridade": 2,
+            "motivo": f"Margem positiva de {margem:.1f}% frente ao Preço-Teto.",
+        }
+
+    return {
+        "sinal": "MANTER / NÃO APORTAR",
+        "prioridade": 4,
+        "motivo": f"Acima do Preço-Teto ({margem:.1f}%). Segurar posição.",
+    }
+
+
+# ==============================================================================
+# 6. ENVIO RESPONSIVO DE ALERTAS (WHATSAPP CURTO + E-MAIL COMPLETO)
+# ==============================================================================
+def enviar_whatsapp(mensagem: str):
+    if not (WHATSAPP_PHONE and WHATSAPP_APIKEY):
+        return
+    # Limita tamanho para manter leitura limpa e responsiva no celular
+    texto_limpo = mensagem[:1400]
+    url = (
+        f"https://api.callmebot.com/whatsapp.php"
+        f"?phone={urllib.parse.quote(WHATSAPP_PHONE)}"
+        f"&text={urllib.parse.quote(texto_limpo)}"
+        f"&apikey={urllib.parse.quote(WHATSAPP_APIKEY)}"
+    )
+    requisicao_segura(url)
+
+
+def enviar_email(assunto: str, corpo_texto: str):
+    if not (EMAIL_SENDER and EMAIL_PASSWORD and EMAIL_RECEIVER):
+        return
+    msg = MIMEMultipart()
+    msg["From"] = EMAIL_SENDER
+    msg["To"] = EMAIL_RECEIVER
+    msg["Subject"] = assunto
+    msg.attach(MIMEText(corpo_texto, "plain", "utf-8"))
+
+    try:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as server:
+            server.login(EMAIL_SENDER, EMAIL_PASSWORD)
+            server.send_message(msg)
+    except Exception:
+        pass
+
+
+# ==============================================================================
+# 7. EXECUÇÃO PRINCIPAL
+# ==============================================================================
+def rodar_monitor():
+    alertas_acionaveis = []
+    relatorio_completo = ["RADAR BESST + JACARÉ — RELATÓRIO AUTOMÁTICO\n"]
+
+    for ticker in TICKERS:
+        dados = obter_dados_acao(ticker)
+        manchetes = buscar_manchetes(ticker)
+        ia_risco = analisar_risco_lateralizacao_ia(dados, manchetes)
+        decisao = classificar_acao(dados, ia_risco)
+
+        preco_str = f"R$ {dados['preco']:.2f}" if dados["preco"] is not None else "N/D"
+        teto_str = f"R$ {dados['preco_teto_bazin']:.2f}" if dados["preco_teto_bazin"] is not None else "N/D"
+        margem_str = f"{dados['margem_seguranca_pct']}%" if dados["margem_seguranca_pct"] is not None else "N/D"
+        dy_str = f"{dados['dy_12m']:.2f}%" if dados["dy_12m"] is not None else "N/D"
+
+        bloco = (
+            f"*{ticker}* — {decisao['sinal']}\n"
+            f"Preço: {preco_str} | Teto Bazin: {teto_str} | Margem: {margem_str} | DY: {dy_str}\n"
+            f"Análise: {decisao['motivo']}\n"
+            f"Contexto: {ia_risco['resumo_risco']}"
+        )
+        relatorio_completo.append(bloco + "\n" + "-" * 35)
+
+        # Dispara alerta apenas para oportunidades, cautela anti-lateralização ou revisão/venda
+        if decisao["sinal"] != "MANTER / NÃO APORTAR" and decisao["sinal"] != "DADOS INCOMPLETOS":
+            alertas_acionaveis.append(
+                f"*{ticker}* [{decisao['sinal']}]\n"
+                f"Preço: {preco_str} | Teto: {teto_str} ({margem_str})\n"
+                f"{ia_risco['resumo_risco']}"
+            )
+
+    texto_email = "\n".join(relatorio_completo)
+    print(texto_email)
+
+    if alertas_acionaveis:
+        msg_whats = "RADAR B3 (BESST + JACARÉ)\n\n" + "\n\n".join(alertas_acionaveis)
+        enviar_whatsapp(msg_whats)
+        enviar_email("Radar BESST + Jacaré: Alertas de Aporte / Risco", texto_email)
+
+
+if __name__ == "__main__":
+    rodar_monitor()
