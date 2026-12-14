@@ -1,16 +1,21 @@
-name: Radar BESST e Metodo do Jacare
+name: Radar BESST + Jacaré
 
 on:
-  schedule:
-    # 14:00 UTC = 11:00 BRT | 20:30 UTC = 17:30 BRT (segunda a sexta)
-    - cron: "0 14 * * 1-5"
-    - cron: "30 20 * * 1-5"
   workflow_dispatch:
+    inputs:
+      tickers:
+        description: "Digite uma ou mais ações B3 separadas por vírgula (ex.: BBAS3, ITSA4, TAEE11)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
 
 jobs:
   executar-radar:
+    name: Analisar ações selecionadas
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - name: Baixar código
         uses: actions/checkout@v4
@@ -18,16 +23,17 @@ jobs:
       - name: Configurar Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: Instalar dependências
-        run: |
-          pip install requests yfinance
+        run: python -m pip install requests yfinance
 
-      - name: Rodar monitor
+      - name: Gerar relatório das ações selecionadas
         env:
+          TICKERS_ANALISE: ${{ inputs.tickers }}
           BRAPI_TOKEN: ${{ secrets.BRAPI_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
           WHATSAPP_PHONE: ${{ secrets.WHATSAPP_PHONE }}
           WHATSAPP_APIKEY: ${{ secrets.WHATSAPP_APIKEY }}
           EMAIL_SENDER: ${{ secrets.EMAIL_SENDER }}
