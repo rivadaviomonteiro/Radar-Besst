@@ -16,6 +16,7 @@ import yfinance as yf
 # 1. CONFIGURAÇÃO DA LISTA DE AÇÕES (Basta adicionar ou remover tickers aqui)
 # ==============================================================================
 TICKERS = [
+TICKERS_PADRAO = [
     "BBAS3", "ITSA4", "ISAE4", "CXSE3", "BBSE3",
     "VIVT3", "KLBN4", "AURE3", "TAEE11", "CYRE3",
     "ALOS3", "B3SA3", "PETR4"
@@ -30,6 +31,24 @@ NOMES_EMPRESAS = {
 }
 TICKERS_SEM_DIVIDA_EBITDA_COMPARAVEL = {"BBAS3", "ITSA4", "CXSE3", "BBSE3"}
 
+
+def obter_tickers_selecionados() -> list[str]:
+    """Lê os tickers informados no acionamento manual do GitHub Actions."""
+    entrada = os.getenv("TICKERS_ANALISE", "").strip()
+    if not entrada:
+        return TICKERS_PADRAO.copy()
+
+    informados = [parte for parte in re.split(r"[,;\s]+", entrada.upper()) if parte]
+    invalidos = [ticker for ticker in informados if not re.fullmatch(r"[A-Z]{4}\d{1,2}", ticker)]
+    if invalidos:
+        raise ValueError(
+            "Ticker(s) inválido(s): " + ", ".join(invalidos)
+            + ". Use códigos B3 como BBAS3, ITSA4 ou TAEE11, separados por vírgula."
+        )
+
+    # Remove repetidos sem alterar a ordem informada.
+    return list(dict.fromkeys(informados))
+
 # Parâmetros do método BESST + Jacaré
 META_DIVIDEND_YIELD = 0.06      # 6% ao ano (Preço-Teto Bazin = DPA / 0.06)
 DESCONTO_JACARE_MIN = 0.15      # 15% abaixo do Preço-Teto = Compra Forte ("Boca do Jacaré")
@@ -40,6 +59,7 @@ DY_MAXIMO_REALISTA_PCT = 25.0   # Trava contra dados corrompidos/duplicados de D
 BRAPI_TOKEN = os.getenv("BRAPI_TOKEN", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite"
 ULTIMA_CHAMADA_GEMINI = 0.0
 
 WHATSAPP_PHONE = os.getenv("WHATSAPP_PHONE", "")      # Ex: 5585999999999
@@ -626,9 +646,16 @@ def enviar_email(assunto: str, corpo_texto: str):
 def rodar_monitor():
     alertas_acionaveis = []
     tem_pendencias = False
+    try:
+        tickers_analise = obter_tickers_selecionados()
+    except ValueError as exc:
+        raise SystemExit(str(exc))
+
     gerado_em = datetime.now().astimezone().strftime("%d/%m/%Y %H:%M %Z")
     relatorio_completo = [
         f"RADAR BESST + JACARÉ — RELATÓRIO AUTOMÁTICO\nGerado em: {gerado_em} (não é o horário de atualização das fontes)\n"
+        f"RADAR BESST + JACARÉ — RELATÓRIO SOB DEMANDA\nGerado em: {gerado_em} (não é o horário de atualização das fontes)\n"
+        f"Ações solicitadas: {', '.join(tickers_analise)}\n"
         "Critérios: teto Bazin = proventos com data ex/data-com nos últimos 12 meses / DY-meta; "
         "margem positiva indica preço abaixo do teto. A IA só faz triagem das manchetes encontradas: "
         "ausência de alerta nas manchetes não significa baixo risco da empresa. "
@@ -637,6 +664,7 @@ def rodar_monitor():
     ]
 
     for ticker in TICKERS:
+    for ticker in tickers_analise:
         dados = obter_dados_acao(ticker)
         manchetes = buscar_manchetes(ticker)
         ia_risco = analisar_risco_lateralizacao_ia(dados, manchetes)
