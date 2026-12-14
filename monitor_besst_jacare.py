@@ -15,7 +15,7 @@ import yfinance as yf
 # ==============================================================================
 # 1. CONFIGURAÇÃO DA LISTA DE AÇÕES (Basta adicionar ou remover tickers aqui)
 # ==============================================================================
-TICKERS = [
+
 TICKERS_PADRAO = [
     "BBAS3", "ITSA4", "ISAE4", "CXSE3", "BBSE3",
     "VIVT3", "KLBN4", "AURE3", "TAEE11", "CYRE3",
